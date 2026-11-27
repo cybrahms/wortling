@@ -1,5 +1,6 @@
 """Read-only operational signals. Never return capture text or provider bodies."""
 
+import os
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
@@ -11,10 +12,32 @@ from wortling.db import Database
 from wortling.llm.client import LLMClient
 
 
+def build_sha() -> str | None:
+    """Which commit this process was built from, or None when it cannot say.
+
+    `scripts/build.sh` passes BUILD_SHA as the build arg, and the Dockerfile
+    carries it into the image as `WORTLING_BUILD_SHA`, which is what the API
+    already reports at `GET /v1/health`. `BUILD_SHA` is read too so that a
+    deployment setting it in the container's own environment also answers.
+
+    The Dockerfile's default, "development", is an image nobody labelled, and
+    reporting that word would have the watchdog compare a revision git resolves
+    to nothing. An unlabelled build is unknown, which is the truth.
+    """
+    for name in ("WORTLING_BUILD_SHA", "BUILD_SHA"):
+        value = (os.environ.get(name) or "").strip()
+        if value and value != "development":
+            return value
+    return None
+
+
 def operational_status(settings: Settings, *, probe_provider=False, transport=None) -> dict:
     timestamp = datetime.now(UTC)
     issues = []
-    metrics = {}
+    # Which commit this process is. scripts/build.sh labels the image, and the
+    # host watchdog compares this answer with the checkout: a service that
+    # cannot say what it is cannot be told it is behind.
+    metrics = {"build_sha": build_sha()}
 
     def age(value):
         return (timestamp - datetime.fromisoformat(value)).total_seconds()

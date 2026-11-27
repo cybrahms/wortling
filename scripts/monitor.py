@@ -25,6 +25,15 @@ from pathlib import Path
 # reads "0.2s" and knows the vendor's sentence was not the diagnosis.
 CLOCK_SKEW_LIMIT = 30
 
+# How long a merge may sit undeployed before the watchdog names it. Building is a
+# deliberate act here (`scripts/build.sh`), so a commit that reached main an hour
+# ago is not a finding. One that has been ready for a day and is still not what
+# serves requests is the defect nobody can see from outside: the alert-clearing
+# fix in eb49131 merged on 2026-11-07 into a service whose image was built on
+# 2026-11-02, so four application alerts could not be cleared by the code that
+# was supposed to clear them, and every check on the host said the worker was up.
+DEPLOYMENT_GRACE_SECONDS = 24 * 3600
+
 # The closed set of issue names this watchdog may raise and the component each
 # one speaks about. It is data in the repo rather than a constant here, because
 # the names come from two places - this script and the worker's own ops-check -
@@ -142,6 +151,85 @@ def probe_worker(repo, timeout=60):
     return report, result.returncode, result.stderr.strip()
 
 
+def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECONDS):
+    """What is serving, measured against what the checkout says should be.
+
+    Returns `distance` (commits the checkout has that the running image does
+    not), `head`, `head_commit_age_seconds`, a `reason` when the answer is
+    unknown, and the issue to name, if any.
+
+    An unknown is returned as unknown. Answering "up to date" for an image
+    built before `scripts/build.sh` labelled images is how a service three weeks
+    behind main reads healthy: on 2026-11-22 the worker reported no BUILD_SHA at
+    all and nothing noticed.
+    """
+    clock = now or time.time()
+    repo = Path(repo or ".")
+
+    def git(*args):
+        try:
+            return subprocess.run(
+                ["git", "-C", str(repo), *args],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    state = {
+        "distance": None,
+        "head": None,
+        "head_commit_age_seconds": None,
+        "issue": None,
+        "reason": None,
+    }
+    head = git("rev-parse", "HEAD")
+    if head is None or head.returncode or not head.stdout.strip():
+        state["reason"] = (
+            "the checkout is not a git repository, so there is nothing to compare with"
+        )
+        return state
+    state["head"] = head.stdout.strip()[:12]
+    committed = git("log", "-1", "--format=%ct", "HEAD")
+    if committed is not None and committed.returncode == 0 and committed.stdout.strip():
+        state["head_commit_age_seconds"] = round(clock - int(committed.stdout.strip()))
+
+    # A clock that reads the checkout's own age as negative is a host problem
+    # this function cannot fix; treat it as old enough to name rather than
+    # letting the comparison go quiet.
+    ready = state["head_commit_age_seconds"] is None or state["head_commit_age_seconds"] >= grace
+
+    def unknown(reason):
+        state["reason"] = reason
+        if ready:
+            state["issue"] = "deployment_unverifiable"
+        return state
+
+    if not build_sha:
+        return unknown(
+            "the worker reports no build label (WORTLING_BUILD_SHA), so it cannot say "
+            "what it is running"
+        )
+    # `git()` answers None when the call could not run at all, which includes the
+    # 30-second timeout: a slow cat-file must read as unknown, not take the
+    # watchdog down with an AttributeError on the way to saying so.
+    probed = git("cat-file", "-e", build_sha + "^{commit}")
+    if probed is None or probed.returncode:
+        return unknown(f"the worker reports {build_sha[:12]}, which this checkout does not have")
+
+    compared = git("rev-list", "--left-right", "--count", f"{build_sha}...HEAD")
+    if compared is None or compared.returncode:
+        return unknown("git could not compare the running commit with this checkout")
+    running_only, checkout_only = (int(part) for part in compared.stdout.split())
+    if running_only:
+        return unknown(f"the worker runs {running_only} commit(s) that are not in this checkout")
+    state["distance"] = checkout_only
+    if checkout_only and ready:
+        state["issue"] = "stale_deployment"
+    return state
+
+
 def collect(repo=None, *, skew=None):
     issues = []
     metrics = {}
@@ -166,6 +254,25 @@ def collect(repo=None, *, skew=None):
         return {"issues": sorted(set(issues)), "metrics": metrics}
     issues.extend(report["issues"])
     metrics = {**metrics, **report["metrics"]}
+    deployment = deployment_state(repo, report["metrics"].get("build_sha"))
+    if deployment["head"]:
+        metrics["checkout_head"] = deployment["head"]
+    if deployment["head_commit_age_seconds"] is not None:
+        metrics["checkout_head_age_seconds"] = deployment["head_commit_age_seconds"]
+    if deployment["distance"] is not None:
+        metrics["deployment_distance"] = deployment["distance"]
+    # A reason with no head means the watchdog is not running from the
+    # checkout at all; there is nothing to measure and nothing to report.
+    if deployment["reason"] and deployment["head"]:
+        metrics["deployment_note"] = deployment["reason"]
+    # The names are spelled out rather than appended from the dict: this file's
+    # issue names are a closed set the registry checks by reading
+    # `issues.append("...")` out of the syntax tree, and a name arriving through
+    # a variable is a name nobody can audit.
+    if deployment["issue"] == "stale_deployment":
+        issues.append("stale_deployment")
+    elif deployment["issue"] == "deployment_unverifiable":
+        issues.append("deployment_unverifiable")
     if returncode and not report["issues"]:
         issues.append("worker_probe_failed")
         if stderr:
