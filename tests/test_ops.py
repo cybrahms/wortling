@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -35,6 +36,26 @@ def test_idle_worker_is_healthy_and_dead_worker_is_detected(healthy):
     assert "worker_heartbeat_stale" in operational_status(settings)["issues"]
     path.unlink()
     assert "worker_heartbeat_missing" in operational_status(settings)["issues"]
+
+
+def test_the_worker_says_which_commit_it_runs(healthy, monkeypatch):
+    """The deployment check is only as good as this answer.
+
+    The Dockerfile carries the build gate's SHA in as WORTLING_BUILD_SHA, so
+    reading BUILD_SHA here reports nothing for every image script/build.sh
+    ever built, and an unlabelled default of "development" would have the
+    watchdog compare a revision git cannot resolve.
+    """
+    settings, _ = healthy
+    for name in ("WORTLING_BUILD_SHA", "BUILD_SHA"):
+        monkeypatch.delenv(name, raising=False)
+    assert operational_status(settings)["metrics"]["build_sha"] is None
+    monkeypatch.setenv("WORTLING_BUILD_SHA", "c3f4db8")
+    assert operational_status(settings)["metrics"]["build_sha"] == "c3f4db8"
+    monkeypatch.setenv("WORTLING_BUILD_SHA", "development")
+    assert operational_status(settings)["metrics"]["build_sha"] is None
+    monkeypatch.setenv("BUILD_SHA", "71db329")
+    assert operational_status(settings)["metrics"]["build_sha"] == "71db329"
 
 
 @pytest.mark.parametrize(
@@ -285,6 +306,17 @@ class _HealthyAPI:
         return b'{"status": "ok"}'
 
 
+_REAL_RUN = subprocess.run
+
+_CURRENT = {
+    "distance": None,
+    "head": None,
+    "head_commit_age_seconds": None,
+    "issue": None,
+    "reason": None,
+}
+
+
 class _Docker:
     """subprocess.run for a docker daemon that has (or has not) a worker.
 
@@ -299,6 +331,12 @@ class _Docker:
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
+        if argv[:1] == ["git"]:
+            # The deployment check asks the checkout which commit it is. That is
+            # a fact about this repository, not about the daemon, so it goes to
+            # git: the fake exists to catch a probe that shells out where the
+            # API was meant to be used, not to stand in for the whole machine.
+            return _REAL_RUN(argv, **kwargs)
         if argv[:2] == ["docker", "ps"]:
             return _Answer(stdout="".join(name + "\n" for name in self.names))
         if argv[:2] == ["docker", "exec"]:
@@ -310,6 +348,10 @@ def _watching(monkeypatch, docker):
     module = monitor_module()
     monkeypatch.setattr(module.subprocess, "run", docker)
     monkeypatch.setattr(module.urllib.request, "urlopen", lambda *args, **kwargs: _HealthyAPI())
+    # The deployment check asks the repository under the watchdog which commit
+    # it is; that is a fact about this checkout, not about the probe, so it is
+    # answered here and asserted in test_monitor_deployment.py instead.
+    monkeypatch.setattr(module, "deployment_state", lambda *args, **kwargs: _CURRENT)
     return module
 
 
@@ -391,6 +433,28 @@ def test_a_worker_that_reports_issues_is_still_the_workers_problem(monkeypatch):
 
     assert report["issues"] == ["failed_jobs"]
     assert report["metrics"] == {"jobs": {"failed": 1}}
+
+
+def test_the_watchdog_names_a_deployment_that_is_behind(monkeypatch):
+    """The finding this check exists for: a worker whose alert-clearing fix was
+    merged and never deployed answered "up" to every probe that did not ask what
+    commit it was."""
+    module = _watching(monkeypatch, _Docker(stdout=json.dumps({"issues": [], "metrics": {}})))
+    monkeypatch.setattr(
+        module,
+        "deployment_state",
+        lambda *args, **kwargs: {
+            "distance": 7,
+            "head": "c3f4db8",
+            "head_commit_age_seconds": 3 * 86400,
+            "issue": "stale_deployment",
+            "reason": None,
+        },
+    )
+    report = module.collect(".")
+    assert "stale_deployment" in report["issues"]
+    assert report["metrics"]["deployment_distance"] == 7
+    assert report["metrics"]["checkout_head"] == "c3f4db8"
 
 
 def install_monitor_module():

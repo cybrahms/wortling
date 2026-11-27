@@ -68,6 +68,14 @@
     "provider_probe_failed": {
       "component": "llm-provider",
       "meaning": "the /models probe raised before it got a status. The exception class rides in metrics.provider_probe_error, because 'provider_probe_failed' alone sent a crew member into the container to find out what it was."
+    },
+    "stale_deployment": {
+      "component": "deployment",
+      "meaning": "the image serving requests was built from a commit that main has moved past, and main's head has been ready for more than a day. The fix everyone believes is live is not the code being run: on 2026-11-22 the alert-clearing fix merged on 2026-11-07 into an image built on 2026-11-02, and every health check on the host said the worker was fine."
+    },
+    "deployment_unverifiable": {
+      "component": "deployment",
+      "meaning": "the worker could not say which commit it runs: no BUILD_SHA, a commit this checkout does not have, or a build from a branch main never carried. Unknown, never up to date - an image built before scripts/build.sh existed reported nothing and read as healthy for three weeks."
     }
   }
 }
