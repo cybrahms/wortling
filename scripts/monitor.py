@@ -170,7 +170,9 @@ def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECOND
         try:
             return subprocess.run(
                 ["git", "-C", str(repo), *args],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -184,7 +186,9 @@ def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECOND
     }
     head = git("rev-parse", "HEAD")
     if head is None or head.returncode or not head.stdout.strip():
-        state["reason"] = "the checkout is not a git repository, so there is nothing to compare with"
+        state["reason"] = (
+            "the checkout is not a git repository, so there is nothing to compare with"
+        )
         return state
     state["head"] = head.stdout.strip()[:12]
     committed = git("log", "-1", "--format=%ct", "HEAD")
@@ -203,8 +207,15 @@ def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECOND
         return state
 
     if not build_sha:
-        return unknown("the worker reports no BUILD_SHA, so it cannot say what it is running")
-    if git("cat-file", "-e", build_sha + "^{commit}").returncode:
+        return unknown(
+            "the worker reports no build label (WORTLING_BUILD_SHA), so it cannot say "
+            "what it is running"
+        )
+    # `git()` answers None when the call could not run at all, which includes the
+    # 30-second timeout: a slow cat-file must read as unknown, not take the
+    # watchdog down with an AttributeError on the way to saying so.
+    probed = git("cat-file", "-e", build_sha + "^{commit}")
+    if probed is None or probed.returncode:
         return unknown(f"the worker reports {build_sha[:12]}, which this checkout does not have")
 
     compared = git("rev-list", "--left-right", "--count", f"{build_sha}...HEAD")
@@ -212,9 +223,7 @@ def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECOND
         return unknown("git could not compare the running commit with this checkout")
     running_only, checkout_only = (int(part) for part in compared.stdout.split())
     if running_only:
-        return unknown(
-            f"the worker runs {running_only} commit(s) that are not in this checkout"
-        )
+        return unknown(f"the worker runs {running_only} commit(s) that are not in this checkout")
     state["distance"] = checkout_only
     if checkout_only and ready:
         state["issue"] = "stale_deployment"

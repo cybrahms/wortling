@@ -74,16 +74,19 @@ application alerts, missing/successful backups older than 30 hours, and
 collection syncs more than 30 minutes past their scheduled time.
 
 The host watchdog also asks whether the running image is the code `main` calls
-for. The worker reports the `BUILD_SHA` that `scripts/build.sh` labelled it with,
-and the watchdog compares that commit with the checkout it runs from: a commit
-merged in the last day is not a finding, because building is a deliberate act,
-but an image that is behind after a day, or that cannot say which commit it is,
-is named as `stale_deployment` or `deployment_unverifiable`. That check exists
-because the alternative is what happened on 2026-11-22: a fix merged on
-2026-11-07 in an image built on 2026-11-02, three weeks of health checks saying
-the worker was up, and four application alerts the running code could not clear. Pending work
-for a disabled learner is still reported: accepting captures without processing
-them must be visible. Provider probing authenticates `/models` and checks that
+for. The worker reports the build label `scripts/build.sh` baked into the image
+(`WORTLING_BUILD_SHA`, the same value `GET /v1/health` shows), and the watchdog
+compares that commit with the checkout it runs from: a commit merged in the last
+day is not a finding, because building is a deliberate act, but an image that is
+behind after a day, or that cannot say which commit it is, is named as
+`stale_deployment` or `deployment_unverifiable`. That check exists because the
+alternative is what happened on 2026-11-22: a fix merged on 2026-11-07 in an
+image built on 2026-11-02, three weeks of health checks saying the worker was
+up, and four application alerts the running code could not clear.
+
+Pending work for a disabled learner is still reported: accepting captures
+without processing them must be visible. Provider probing authenticates
+`/models` and checks that
 all configured models exist. It does not spend inference tokens or prove that
 inference quotas and structured generation work; actual failures become queue
 and application-alert signals.

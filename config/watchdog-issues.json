@@ -75,7 +75,7 @@
     },
     "deployment_unverifiable": {
       "component": "deployment",
-      "meaning": "the worker could not say which commit it runs: no BUILD_SHA, a commit this checkout does not have, or a build from a branch main never carried. Unknown, never up to date - an image built before scripts/build.sh existed reported nothing and read as healthy for three weeks."
+      "meaning": "the worker could not say which commit it runs: no WORTLING_BUILD_SHA (the label scripts/build.sh bakes into the image, also shown at GET /v1/health), a commit this checkout does not have, or a build from a branch main never carried. Unknown, never up to date - an image built before the build gate existed reported nothing and read as healthy for three weeks."
     }
   }
 }

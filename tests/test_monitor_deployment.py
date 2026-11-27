@@ -107,7 +107,7 @@ def test_an_image_that_cannot_name_itself_is_unknown_not_current(repo):
     state = monitor().deployment_state(root, None, now=aged(root, 5 * DAY))
     assert state["distance"] is None
     assert state["issue"] == "deployment_unverifiable"
-    assert "no BUILD_SHA" in state["reason"]
+    assert "WORTLING_BUILD_SHA" in state["reason"]
 
 
 def test_a_new_checkout_with_no_build_sha_is_quiet_for_a_day(repo):
@@ -148,3 +148,26 @@ def test_a_directory_that_is_not_a_repository_does_not_crash_the_watchdog(tmp_pa
     assert state["issue"] is None
     assert state["distance"] is None
     assert "not a git repository" in state["reason"]
+
+
+def test_a_git_call_that_cannot_run_is_unknown_not_a_traceback(repo, monkeypatch):
+    """A slow `git cat-file` must read as unknown, not take the run down.
+
+    `git()` answers None when the call could not run at all, which includes the
+    30-second timeout, and the first draft read `.returncode` off that None: one
+    slow call replaced the watchdog's report with an AttributeError, which is
+    the silence this check exists to end.
+    """
+    root, _ = repo
+    module = monitor()
+    real = module.subprocess.run
+
+    def slow_for_cat_file(argv, **kwargs):
+        if argv[:4] == ["git", "-C", str(root), "cat-file"]:
+            raise subprocess.TimeoutExpired(argv, 30)
+        return real(argv, **kwargs)
+
+    monkeypatch.setattr(module.subprocess, "run", slow_for_cat_file)
+    state = module.deployment_state(root, "0" * 40, now=aged(root, 5 * DAY))
+    assert state["issue"] == "deployment_unverifiable"
+    assert "does not have" in state["reason"]
