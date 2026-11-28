@@ -34,6 +34,19 @@ CLOCK_SKEW_LIMIT = 30
 # was supposed to clear them, and every check on the host said the worker was up.
 DEPLOYMENT_GRACE_SECONDS = 24 * 3600
 
+# How long the watchdog may go between its own runs before a gap is read as
+# "this host was not running it" rather than as lateness. Twice the monitor's
+# 300-second StartInterval: one missed tick is lateness, two is a suspended
+# machine or a dead job. On 2026-11-28T00:47+01:00 a wake from ninety minutes of
+# sleep produced `worker_heartbeat_stale` at 905 seconds with the worker five
+# seconds old by the time anyone looked: both processes were frozen together,
+# and none of the fifteen-minute silence was about the worker.
+SUSPEND_SLACK_SECONDS = 600
+
+# Where the watchdog records its own last run and what it delivered. The same
+# file `deploy/install-monitor.py` installs and `notify` updates.
+DEFAULT_STATE = "~/.local/state/wortling-monitor/state.json"
+
 # The closed set of issue names this watchdog may raise and the component each
 # one speaks about. It is data in the repo rather than a constant here, because
 # the names come from two places - this script and the worker's own ops-check -
@@ -230,7 +243,7 @@ def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECOND
     return state
 
 
-def collect(repo=None, *, skew=None):
+def collect(repo=None, *, skew=None, since=None, clock=time.time):
     issues = []
     metrics = {}
     measured = (skew or clock_skew)()
@@ -277,6 +290,21 @@ def collect(repo=None, *, skew=None):
         issues.append("worker_probe_failed")
         if stderr:
             metrics = {**metrics, "probe_warning": stderr[:400]}
+    # A heartbeat that went stale across a gap in the watchdog's own runs is not
+    # evidence about the worker. Both processes live on this host, so a suspend
+    # freezes them together: the worker does not beat while the machine is
+    # asleep, and the watchdog's first look after waking finds a heartbeat as old
+    # as the sleep. Saying "the worker stopped" from that reading is how a
+    # healthy service earns a queue entry every time the laptop lid closes. The
+    # gap is recorded instead, and the next run - which has no gap and sees a
+    # worker that is beating again - judges it properly.
+    if since is not None:
+        gap = clock() - since
+        if gap > SUSPEND_SLACK_SECONDS:
+            metrics["watchdog_gap_seconds"] = round(gap)
+            if "worker_heartbeat_stale" in issues:
+                issues = [issue for issue in issues if issue != "worker_heartbeat_stale"]
+                metrics["heartbeat_stale_after_gap"] = True
     return {"issues": sorted(set(issues)), "metrics": metrics}
 
 
@@ -442,15 +470,32 @@ def notify(report, state_path, *, filer=None, sender=send_alert, clock=time.time
     temporary.replace(state_path)
 
 
+def last_snapshot(state_path=None):
+    """When this watchdog last recorded a run, or None if it never has.
+
+    It is the watchdog's own record of having looked, and it is the only way the
+    next run can tell "nothing has happened for ninety minutes" from "this
+    machine was not here to look". A missing or unreadable state file answers
+    None: an unknown gap must never be read as a known one.
+    """
+    path = Path(state_path or DEFAULT_STATE).expanduser()
+    try:
+        value = json.loads(path.read_text()).get("checked_at")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, (int, float)) else None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    report = collect(Path(__file__).resolve().parents[1])
+    state_path = Path(DEFAULT_STATE).expanduser()
+    report = collect(Path(__file__).resolve().parents[1], since=last_snapshot(state_path))
     print(json.dumps({"checked_at": time.time(), **report}), flush=True)
     if not args.dry_run:
         try:
-            notify(report, Path.home() / ".local/state/wortling-monitor/state.json")
+            notify(report, state_path)
         except Exception:
             # urllib exceptions can embed the Telegram URL, which contains a secret.
             print("Wortling monitor alert delivery/state update failed", flush=True)
