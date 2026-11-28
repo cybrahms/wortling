@@ -493,3 +493,47 @@ def test_the_probe_refuses_to_choose_between_two_worker_containers(monkeypatch):
     assert report["issues"] == ["probe_cannot_run"]
     assert "several worker containers" in report["metrics"]["probe_error"]
     assert not [call for call in docker.calls if call[:2] == ["docker", "exec"]]
+
+
+def _stale_worker():
+    return json.dumps(
+        {"issues": ["worker_heartbeat_stale"], "metrics": {"worker_heartbeat_age_seconds": 905}}
+    )
+
+
+def test_a_stale_heartbeat_across_a_gap_in_the_watchdogs_runs_is_not_an_issue(monkeypatch):
+    """The 2026-11-28T00:47 reading: 905 seconds, after the host slept through it.
+
+    Both the worker and the watchdog live on this host, so a suspend freezes them
+    together and the first look after waking finds a heartbeat as old as the
+    sleep. The reading is kept as a metric and the gap is named, but the run does
+    not file a queue entry for a worker that is beating by the time anybody reads
+    it.
+    """
+    module = _watching(monkeypatch, _Docker(stdout=_stale_worker()))
+    report = module.collect(".", since=1000.0, clock=lambda: 1000.0 + 5400)
+    assert report["issues"] == []
+    assert report["metrics"]["watchdog_gap_seconds"] == 5400
+    assert report["metrics"]["heartbeat_stale_after_gap"] is True
+    assert report["metrics"]["worker_heartbeat_age_seconds"] == 905
+
+
+def test_a_stale_heartbeat_without_a_gap_is_still_named(monkeypatch):
+    """The excuse is the gap, not the issue: a watchdog that ran on time and
+    found a stale heartbeat is looking at a worker that stopped."""
+    module = _watching(monkeypatch, _Docker(stdout=_stale_worker()))
+    report = module.collect(".", since=1000.0, clock=lambda: 1000.0 + 300)
+    assert report["issues"] == ["worker_heartbeat_stale"]
+    assert "watchdog_gap_seconds" not in report["metrics"]
+
+
+def test_the_watchdog_reads_its_own_last_run_without_guessing(tmp_path):
+    module = monitor_module()
+    assert module.last_snapshot(tmp_path / "absent.json") is None
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"checked_at": 1795813953.4, "issues": []}))
+    assert module.last_snapshot(state) == 1795813953.4
+    state.write_text("{not json")
+    assert module.last_snapshot(state) is None
+    state.write_text(json.dumps({"issues": []}))
+    assert module.last_snapshot(state) is None
