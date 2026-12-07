@@ -219,7 +219,14 @@ def test_watchdog_files_a_crew_todo_and_rings_nobody(tmp_path):
     assert [title for title, _, _ in filed] == ["wortling needs attention: failed_jobs"]
     assert filed[0][1]["issues"] == ["failed_jobs"]
     assert filed[0][1]["metrics"] == {"jobs": {"failed": 1}}
-    assert "ops-check" in filed[0][1]["instructions"]
+    # The instruction has to name the container form: run from a checkout, the
+    # same probe reports a missing database and worker heartbeat that belong to
+    # the checkout, so a crew member following the old wording read a degraded
+    # report about a healthy station (2026-12-07, provider_probe_failed).
+    instructions = filed[0][1]["instructions"]
+    assert "docker exec" in instructions
+    assert "ops-check --probe-provider" in instructions
+    assert "uv run wortling ops-check" not in instructions
     # The recovery is history and goes in the state file, not on the queue: a
     # todo reading "operational checks are healthy" is a work item with no work.
     assert json.loads(state.read_text())["issues"] == []
