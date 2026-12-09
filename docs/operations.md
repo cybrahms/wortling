@@ -89,7 +89,12 @@ without processing them must be visible. Provider probing authenticates
 `/models` and checks that
 all configured models exist. It does not spend inference tokens or prove that
 inference quotas and structured generation work; actual failures become queue
-and application-alert signals.
+and application-alert signals. A connection that drops before it answers is
+retried twice with a five-second timeout, because one is a fact about a
+connection and not about the provider: eleven of the thirteen
+`provider_probe_failed` snapshots in the watchdog's first eight weeks were
+followed by a healthy one. `metrics.provider_probe_attempts` records how many
+attempts a probe needed.
 
 An application alert is a standing issue only while it still says something
 about now, which is two rules in `src/wortling/alerts.py`. A success clears the
