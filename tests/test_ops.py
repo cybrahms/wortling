@@ -177,6 +177,7 @@ def test_a_transport_failure_says_what_kind_it_was(healthy, monkeypatch):
     settings, _ = healthy
     settings.llm.api_key_env = "SYNTHETIC_API_KEY"
     monkeypatch.setenv("SYNTHETIC_API_KEY", "private-key")
+    monkeypatch.setattr("wortling.ops.time.sleep", lambda _: None)
 
     def refuse(request):
         raise httpx.ConnectError("failed to reach sk-live-private-token")
@@ -186,7 +187,58 @@ def test_a_transport_failure_says_what_kind_it_was(healthy, monkeypatch):
     )
     assert "provider_probe_failed" in report["issues"]
     assert report["metrics"]["provider_probe_error"] == "ConnectError"
+    assert report["metrics"]["provider_probe_attempts"] == 3
     assert "private" not in str(report), "the reason must be a class, not a message"
+
+
+def test_a_transient_probe_failure_is_retried_before_it_alarms(healthy, monkeypatch):
+    """2026-12-09: the watchdog filed `provider_probe_failed` off one
+    `RemoteProtocolError` and the next snapshot answered 200, so the crew got a
+    todo with nothing in it to fix. A connection that died before it answered is
+    worth another attempt, and a probe that needed one says so in its metrics
+    rather than only in the log of whoever was watching."""
+    settings, _ = healthy
+    settings.llm.api_key_env = "SYNTHETIC_API_KEY"
+    monkeypatch.setenv("SYNTHETIC_API_KEY", "private-key")
+    monkeypatch.setattr("wortling.ops.time.sleep", lambda _: None)
+    attempts = []
+
+    def drop_the_first_connection(request):
+        attempts.append(request)
+        if len(attempts) == 1:
+            raise httpx.RemoteProtocolError("server disconnected")
+        models = [{"id": model} for model in settings.llm.models.values()]
+        return httpx.Response(200, json={"data": models})
+
+    report = operational_status(
+        settings, probe_provider=True, transport=httpx.MockTransport(drop_the_first_connection)
+    )
+    assert report["issues"] == []
+    assert report["metrics"]["provider_http_status"] == 200
+    assert report["metrics"]["provider_probe_attempts"] == 2
+    assert len(attempts) == 2
+
+
+def test_a_provider_that_never_answers_still_alarms(healthy, monkeypatch):
+    """The retries are bounded: a provider down for every attempt is still the
+    finding it was, and the attempt count tells the reader it was not a blip."""
+    settings, _ = healthy
+    settings.llm.api_key_env = "SYNTHETIC_API_KEY"
+    monkeypatch.setenv("SYNTHETIC_API_KEY", "private-key")
+    monkeypatch.setattr("wortling.ops.time.sleep", lambda _: None)
+    attempts = []
+
+    def hang_up(request):
+        attempts.append(request)
+        raise httpx.ReadTimeout("read timed out")
+
+    report = operational_status(
+        settings, probe_provider=True, transport=httpx.MockTransport(hang_up)
+    )
+    assert "provider_probe_failed" in report["issues"]
+    assert report["metrics"]["provider_probe_error"] == "ReadTimeout"
+    assert report["metrics"]["provider_probe_attempts"] == 3
+    assert len(attempts) == 3
 
 
 def monitor_module():

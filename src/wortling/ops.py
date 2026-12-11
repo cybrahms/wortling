@@ -1,6 +1,7 @@
 """Read-only operational signals. Never return capture text or provider bodies."""
 
 import os
+import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 
@@ -10,6 +11,20 @@ from wortling import alerts
 from wortling.config import Settings
 from wortling.db import Database
 from wortling.llm.client import LLMClient
+
+# A probe that fails once is not a statement that the provider is broken. Eight
+# weeks of the watchdog's own log hold thirteen `provider_probe_failed` entries,
+# and the two anybody chased were a `ReadTimeout` and a `RemoteProtocolError`
+# that answered 200 on the very next snapshot: one attempt turned a dropped
+# connection into a crew todo with nothing in it to fix.
+#
+# Three attempts fit inside the monitor's sixty-second budget for this call. The
+# first keeps the twenty seconds a genuinely slow `/models` has always had; the
+# retries are short because a transient failure is a connection that died, not a
+# service thinking about the question for a while.
+PROBE_ATTEMPTS = 3
+PROBE_RETRY_TIMEOUT_SECONDS = 5.0
+PROBE_RETRY_BACKOFF_SECONDS = 0.5
 
 
 def build_sha() -> str | None:
@@ -121,14 +136,30 @@ def operational_status(settings: Settings, *, probe_provider=False, transport=No
         # Exception text can include data. The host monitor still sees a failed probe.
         issues.append("database_probe_failed")
     if probe_provider:
+        attempts = 0
         try:
             token = LLMClient(settings, Database(settings.data_dir)).configured_token()
+            url = settings.llm.base_url.rstrip("/") + "/models"
+            headers = {"Authorization": "Bearer " + token}
             with httpx.Client(transport=transport, timeout=20) as client:
-                response = client.get(
-                    settings.llm.base_url.rstrip("/") + "/models",
-                    headers={"Authorization": "Bearer " + token},
-                )
+                for attempt in range(1, PROBE_ATTEMPTS + 1):
+                    attempts = attempt
+                    try:
+                        response = client.get(
+                            url,
+                            headers=headers,
+                            timeout=20 if attempt == 1 else PROBE_RETRY_TIMEOUT_SECONDS,
+                        )
+                        break
+                    except httpx.TransportError:
+                        # A connection that died before it answered says nothing
+                        # about the provider yet: a fresh one usually answers.
+                        if attempt == PROBE_ATTEMPTS:
+                            raise
+                        time.sleep(PROBE_RETRY_BACKOFF_SECONDS * attempt)
             metrics["provider_http_status"] = response.status_code
+            if attempts > 1:
+                metrics["provider_probe_attempts"] = attempts
             if not response.is_success:
                 issues.append("provider_auth_or_availability_failed")
             else:
@@ -143,6 +174,8 @@ def operational_status(settings: Settings, *, probe_provider=False, transport=No
             # enough to tell those apart and cannot carry a response body or a
             # token, which the message can.
             metrics["provider_probe_error"] = type(exc).__name__
+            if attempts:
+                metrics["provider_probe_attempts"] = attempts
             issues.append("provider_probe_failed")
     return {
         "status": "degraded" if issues else "ok",
