@@ -409,8 +409,11 @@ def _watching(monkeypatch, docker):
     monkeypatch.setattr(module.urllib.request, "urlopen", lambda *args, **kwargs: _HealthyAPI())
     # The deployment check asks the repository under the watchdog which commit
     # it is; that is a fact about this checkout, not about the probe, so it is
-    # answered here and asserted in test_monitor_deployment.py instead.
+    # answered here and asserted in test_monitor_deployment.py instead. The
+    # fetch that keeps origin/main fresh is stubbed for the same reason: no
+    # test run should reach a remote.
     monkeypatch.setattr(module, "deployment_state", lambda *args, **kwargs: _CURRENT)
+    monkeypatch.setattr(module, "refresh_origin", lambda *args, **kwargs: True)
     return module
 
 
@@ -514,6 +517,32 @@ def test_the_watchdog_names_a_deployment_that_is_behind(monkeypatch):
     assert "stale_deployment" in report["issues"]
     assert report["metrics"]["deployment_distance"] == 7
     assert report["metrics"]["checkout_head"] == "c3f4db8"
+
+
+def test_the_watchdog_names_a_checkout_that_is_behind_origin_main(monkeypatch):
+    """A current image measured from an old checkout is still a blind watchdog:
+    on 2026-12-19 the checkout sat twenty commits behind origin/main and read
+    deployment_distance 0 while main's fix was not deployed."""
+    module = _watching(monkeypatch, _Docker(stdout=json.dumps({"issues": [], "metrics": {}})))
+    monkeypatch.setattr(
+        module,
+        "deployment_state",
+        lambda *args, **kwargs: {
+            "distance": 0,
+            "checkout_behind": 1,
+            "checkout_issue": "watchdog_checkout_behind",
+            "head": "01da9e0",
+            "target": "3169364",
+            "head_commit_age_seconds": 2 * 86400,
+            "issue": None,
+            "reason": None,
+        },
+    )
+    report = module.collect(".")
+    assert "watchdog_checkout_behind" in report["issues"]
+    assert report["metrics"]["checkout_behind"] == 1
+    assert report["metrics"]["deployment_target"] == "3169364"
+    assert report["metrics"]["deployment_distance"] == 0
 
 
 def install_monitor_module():

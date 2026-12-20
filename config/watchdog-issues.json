@@ -76,6 +76,10 @@
     "deployment_unverifiable": {
       "component": "deployment",
       "meaning": "the worker could not say which commit it runs: no WORTLING_BUILD_SHA (the label scripts/build.sh bakes into the image, also shown at GET /v1/health), a commit this checkout does not have, or a build from a branch main never carried. Unknown, never up to date - an image built before the build gate existed reported nothing and read as healthy for three weeks."
+    },
+    "watchdog_checkout_behind": {
+      "component": "watchdog",
+      "meaning": "the checkout the watchdog runs from is behind origin/main, so its measurement of the deployment is taken from stale code. On 2026-12-19 the checkout sat at 01da9e0 while origin/main carried the provider-probe retry (3169364), so the running image was compared with the old HEAD and deployment_distance read 0 while main's fix was not deployed. The distance is reported in metrics.checkout_behind."
     }
   }
 }
