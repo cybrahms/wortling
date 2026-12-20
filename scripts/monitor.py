@@ -164,12 +164,42 @@ def probe_worker(repo, timeout=60):
     return report, result.returncode, result.stderr.strip()
 
 
-def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECONDS):
-    """What is serving, measured against what the checkout says should be.
+def refresh_origin(repo, timeout=30):
+    """Fetch origin so the deployment check reads main as it is now.
 
-    Returns `distance` (commits the checkout has that the running image does
-    not), `head`, `head_commit_age_seconds`, a `reason` when the answer is
-    unknown, and the issue to name, if any.
+    The checkout's `origin/main` is only as current as the last fetch. Without
+    this, a watchdog running from an old checkout would compare against an old
+    idea of main and go quiet while main moved on. A failed fetch is not itself
+    reported: the last known main is still the best reference available, and
+    the next run will try again.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(Path(repo or ".")), "fetch", "--quiet", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECONDS):
+    """What is serving, measured against what main says should be running.
+
+    Returns `distance` (commits main has that the running image does not),
+    `checkout_behind` (commits origin/main has that the watchdog's checkout does
+    not), `head`, `target`, `head_commit_age_seconds`, a `reason` when the
+    answer is unknown, and the issue to name, if any.
+
+    The comparison target is `origin/main`, falling back to `HEAD` only when a
+    checkout has no origin/main (as in unit fixtures). Comparing against the
+    checkout's own HEAD is the defect this closes: on 2026-12-19 the checkout
+    sat at 01da9e0 while origin/main carried #35 (3169364), so the running
+    containers were measured against the stale HEAD and `deployment_distance`
+    read 0 while main's fix was not deployed. When HEAD is behind origin/main,
+    `checkout_issue` names `watchdog_checkout_behind`.
 
     An unknown is returned as unknown. Answering "up to date" for an image
     built before `scripts/build.sh` labelled images is how a service three weeks
@@ -192,7 +222,10 @@ def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECOND
 
     state = {
         "distance": None,
+        "checkout_behind": None,
+        "checkout_issue": None,
         "head": None,
+        "target": None,
         "head_commit_age_seconds": None,
         "issue": None,
         "reason": None,
@@ -204,11 +237,25 @@ def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECOND
         )
         return state
     state["head"] = head.stdout.strip()[:12]
-    committed = git("log", "-1", "--format=%ct", "HEAD")
+    origin_main = git("rev-parse", "--verify", "--quiet", "origin/main")
+    if origin_main is not None and origin_main.returncode == 0 and origin_main.stdout.strip():
+        target_ref = "origin/main"
+        target_sha = origin_main.stdout.strip()
+    else:
+        target_ref = "HEAD"
+        target_sha = head.stdout.strip()
+    state["target"] = target_sha[:12]
+    if target_ref != "HEAD":
+        behind = git("rev-list", "--count", f"HEAD..{target_ref}")
+        if behind is not None and behind.returncode == 0 and behind.stdout.strip():
+            state["checkout_behind"] = int(behind.stdout.strip())
+            if state["checkout_behind"]:
+                state["checkout_issue"] = "watchdog_checkout_behind"
+    committed = git("log", "-1", "--format=%ct", target_ref)
     if committed is not None and committed.returncode == 0 and committed.stdout.strip():
         state["head_commit_age_seconds"] = round(clock - int(committed.stdout.strip()))
 
-    # A clock that reads the checkout's own age as negative is a host problem
+    # A clock that reads the target's own age as negative is a host problem
     # this function cannot fix; treat it as old enough to name rather than
     # letting the comparison go quiet.
     ready = state["head_commit_age_seconds"] is None or state["head_commit_age_seconds"] >= grace
@@ -231,14 +278,15 @@ def deployment_state(repo, build_sha, *, now=None, grace=DEPLOYMENT_GRACE_SECOND
     if probed is None or probed.returncode:
         return unknown(f"the worker reports {build_sha[:12]}, which this checkout does not have")
 
-    compared = git("rev-list", "--left-right", "--count", f"{build_sha}...HEAD")
+    compared = git("rev-list", "--left-right", "--count", f"{build_sha}...{target_ref}")
     if compared is None or compared.returncode:
-        return unknown("git could not compare the running commit with this checkout")
-    running_only, checkout_only = (int(part) for part in compared.stdout.split())
+        return unknown("git could not compare the running commit with main")
+    running_only, target_only = (int(part) for part in compared.stdout.split())
     if running_only:
-        return unknown(f"the worker runs {running_only} commit(s) that are not in this checkout")
-    state["distance"] = checkout_only
-    if checkout_only and ready:
+        against = "this checkout" if target_ref == "HEAD" else target_ref
+        return unknown(f"the worker runs {running_only} commit(s) that are not in {against}")
+    state["distance"] = target_only
+    if target_only and ready:
         state["issue"] = "stale_deployment"
     return state
 
@@ -267,13 +315,18 @@ def collect(repo=None, *, skew=None, since=None, clock=time.time):
         return {"issues": sorted(set(issues)), "metrics": metrics}
     issues.extend(report["issues"])
     metrics = {**metrics, **report["metrics"]}
+    refresh_origin(repo)
     deployment = deployment_state(repo, report["metrics"].get("build_sha"))
     if deployment["head"]:
         metrics["checkout_head"] = deployment["head"]
+    if deployment.get("target"):
+        metrics["deployment_target"] = deployment["target"]
     if deployment["head_commit_age_seconds"] is not None:
         metrics["checkout_head_age_seconds"] = deployment["head_commit_age_seconds"]
     if deployment["distance"] is not None:
         metrics["deployment_distance"] = deployment["distance"]
+    if deployment.get("checkout_behind") is not None:
+        metrics["checkout_behind"] = deployment["checkout_behind"]
     # A reason with no head means the watchdog is not running from the
     # checkout at all; there is nothing to measure and nothing to report.
     if deployment["reason"] and deployment["head"]:
@@ -282,6 +335,8 @@ def collect(repo=None, *, skew=None, since=None, clock=time.time):
     # issue names are a closed set the registry checks by reading
     # `issues.append("...")` out of the syntax tree, and a name arriving through
     # a variable is a name nobody can audit.
+    if deployment.get("checkout_issue") == "watchdog_checkout_behind":
+        issues.append("watchdog_checkout_behind")
     if deployment["issue"] == "stale_deployment":
         issues.append("stale_deployment")
     elif deployment["issue"] == "deployment_unverifiable":

@@ -171,3 +171,84 @@ def test_a_git_call_that_cannot_run_is_unknown_not_a_traceback(repo, monkeypatch
     state = module.deployment_state(root, "0" * 40, now=aged(root, 5 * DAY))
     assert state["issue"] == "deployment_unverifiable"
     assert "does not have" in state["reason"]
+
+
+def repo_with_upstream(tmp_path):
+    """A checkout on main whose origin/main has merged one commit it never pulled.
+
+    Returns (checkout, checked_out_commits, merged_commit). The merge happened
+    in another clone and was pushed to the bare remote; `checkout` has fetched
+    it so `origin/main` points at the merge while its own HEAD does not.
+    """
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "--bare", "--initial-branch=main", str(remote))
+    checkout = tmp_path / "checkout"
+    git(tmp_path, "clone", "--quiet", str(remote), str(checkout))
+    shas = []
+    for index in range(3):
+        (checkout / "file.txt").write_text(f"{index}\n")
+        git(checkout, "add", "file.txt")
+        git(checkout, "commit", "--quiet", "-m", f"commit {index}")
+        shas.append(git(checkout, "rev-parse", "HEAD"))
+    git(checkout, "push", "--quiet", "-u", "origin", "main")
+    merged = tmp_path / "merged"
+    git(tmp_path, "clone", "--quiet", str(remote), str(merged))
+    (merged / "file.txt").write_text("merged\n")
+    git(merged, "add", "file.txt")
+    git(merged, "commit", "--quiet", "-m", "merged")
+    merge_sha = git(merged, "rev-parse", "HEAD")
+    git(merged, "push", "--quiet", "origin", "main")
+    git(checkout, "fetch", "--quiet", "origin")
+    return checkout, shas, merge_sha
+
+
+def test_a_checkout_behind_origin_main_is_named(tmp_path):
+    """2026-12-19: the watchdog's checkout sat at 01da9e0 while origin/main
+    carried #35. A monitor whose HEAD is one merge behind must say so by name,
+    even when the running image is current, because every measurement it makes
+    is against stale code."""
+    root, _, merge_sha = repo_with_upstream(tmp_path)
+    state = monitor().deployment_state(root, merge_sha, now=aged(root, 2 * DAY))
+    assert state["target"] == merge_sha[:12]
+    assert state["checkout_behind"] == 1
+    assert state["checkout_issue"] == "watchdog_checkout_behind"
+    assert state["distance"] == 0, "the running image is origin/main's head"
+    assert state["issue"] is None
+
+
+def test_pulling_the_checkout_goes_quiet(tmp_path):
+    root, _, merge_sha = repo_with_upstream(tmp_path)
+    git(root, "pull", "--quiet", "--ff-only")
+    state = monitor().deployment_state(root, merge_sha, now=aged(root, 2 * DAY))
+    assert state["checkout_behind"] == 0
+    assert state["checkout_issue"] is None
+    assert state["distance"] == 0
+    assert state["issue"] is None
+
+
+def test_running_code_is_measured_against_origin_main_not_the_stale_checkout(tmp_path):
+    """The bug in full: checkout HEAD and the running image were the same old
+    commit, so comparing against HEAD reported distance 0 while main's merged
+    fix was not deployed. Against origin/main the distance is one."""
+    root, shas, _ = repo_with_upstream(tmp_path)
+    state = monitor().deployment_state(root, shas[-1], now=aged(root, 2 * DAY))
+    assert state["distance"] == 1
+    assert state["issue"] == "stale_deployment"
+    assert state["checkout_behind"] == 1
+    assert state["checkout_issue"] == "watchdog_checkout_behind"
+
+
+def test_refresh_origin_sees_a_merge_nobody_pulled(tmp_path):
+    """origin/main is only as fresh as the last fetch. The watchdog fetches so
+    a merge nobody pulled still shows up as a behind checkout."""
+    root, shas, merge_sha = repo_with_upstream(tmp_path)
+    # Put origin/main back to the checkout's head, as though the last fetch
+    # predated the merge.
+    git(root, "update-ref", "refs/remotes/origin/main", shas[-1])
+    module = monitor()
+    before = module.deployment_state(root, shas[-1], now=aged(root, 2 * DAY))
+    assert before["checkout_behind"] == 0
+    assert module.refresh_origin(root) is True
+    after = module.deployment_state(root, merge_sha, now=aged(root, 2 * DAY))
+    assert after["checkout_behind"] == 1
+    assert after["checkout_issue"] == "watchdog_checkout_behind"
